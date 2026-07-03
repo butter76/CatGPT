@@ -31,9 +31,9 @@
  *   LKS_CLAMP_STEP          (default 0.4; per-iteration clamp-loop depth
  *                            step piped into LksSearchConfig::params.clamp_step
  *                            on every `go`)
- *   LKS_WL_TEMP_WHITE       (default 0.5; WDL win-vs-loss sharpening temp
+ *   LKS_WL_TEMP_WHITE       (default 0.75; WDL win-vs-loss sharpening temp
  *                            used when the root is White-to-move)
- *   LKS_WL_TEMP_BLACK       (default 0.5; WDL win-vs-loss sharpening temp
+ *   LKS_WL_TEMP_BLACK       (default 0.75; WDL win-vs-loss sharpening temp
  *                            used when the root is Black-to-move; the
  *                            resolved value is piped into
  *                            LksSearchConfig::params.wl_temp at search
@@ -804,8 +804,8 @@ int main(int argc, char* argv[]) {
     const float delta_depth = cli_float("--delta-depth", "LKS_DELTA_DEPTH", 0.2f);
     const float c_puct      = cli_float("--c-puct", "LKS_C_PUCT", 1.75f);
     const float clamp_step  = cli_float("--clamp-step", "LKS_CLAMP_STEP", 0.4f);
-    const float wl_temp_white = cli_float("--wl-temp-white", "LKS_WL_TEMP_WHITE", 0.5f);
-    const float wl_temp_black = cli_float("--wl-temp-black", "LKS_WL_TEMP_BLACK", 0.5f);
+    const float wl_temp_white = cli_float("--wl-temp-white", "LKS_WL_TEMP_WHITE", 0.75f);
+    const float wl_temp_black = cli_float("--wl-temp-black", "LKS_WL_TEMP_BLACK", 0.75f);
     const float max_depth   = cli_float("--max-depth", "LKS_MAX_DEPTH", 32.0f);
 
     // Game-clock time-management tunables (see LksSearchConfig::TimeControl).

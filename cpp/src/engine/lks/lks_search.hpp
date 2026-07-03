@@ -184,13 +184,13 @@ struct SearchParams {
     // draw prob D is held fixed; the W:L contrast is sharpened at this
     // temperature. <1 sharpens (more optimism about the favored side, shrinking
     // the selfplay-noise loss tail); 1.0 == plain P(W)-P(L).
-    float wl_temp = 0.7f;
+    float wl_temp = 0.75f;
 
     // Root-side-dependent WDL temps. The effective value copied into
     // `wl_temp` at search launch (see LksSearch::search): a White-to-move
     // root uses wl_temp_white, otherwise wl_temp_black.
-    float wl_temp_white = 0.5f;
-    float wl_temp_black = 0.5f;
+    float wl_temp_white = 0.75f;
+    float wl_temp_black = 0.75f;
 
     // Heuristic for the initial max_depth stamped onto a freshly evaluated
     // TT entry: default_max_depth = -log(variance * C). Low-variance nodes
