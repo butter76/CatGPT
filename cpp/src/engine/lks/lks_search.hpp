@@ -1775,6 +1775,9 @@ public:
             (board_.sideToMove() == chess::Color::WHITE)
                 ? config.params.wl_temp_white
                 : config.params.wl_temp_black;
+        // Snapshot the descent tunables so a post-search `bestmove()` can
+        // reproduce this search's PUCT allocation (c_puct, fpu_reduction).
+        last_params_ = config.params;
         // Reap a previous worker_main that exited but is still joinable.
         if (worker_.joinable()) {
             worker_.join();
@@ -1928,25 +1931,38 @@ public:
     }
 
     /**
-     * Best root move, computed on the fly as the negamax argmax over the
-     * root's direct (depth-1) children: score = -child_Q from our POV, with
-     * tiebreaks (child max_depth, then prior P). Each child's Q mirrors the
-     * Pass-1 classification — terminal_kind drives a fixed Q;
-     * `isRepetition(1)` / `isHalfMoveDraw()` are checked path-dependently on
-     * `board_`'s own history and scored as draws; everything else reads the
-     * child's TT Q.
+     * Best root move, chosen as the root child with the highest PUCT
+     * allocation `N_i` rather than the highest `-Q`. We rebuild the descent's
+     * Pass-1 `Plan` rows for the root's direct children, run the same Halley
+     * dual solve (`compute_log_allocations`) at the root's TT depth (`log N`),
+     * and return the highest-`alloc` Expanded child. Intuitively this balances
+     * prior `P` against child value `Q`: a child that is bad for the opponent
+     * (low child-`Q`) shrinks its `K - q_i` term and earns more allocation.
      *
-     * This deliberately does NOT use the persisted `pv_child`: an abort can
-     * leave the root's `pv_child` stale or unset (e.g. a rollup that lost the
-     * race, or no rollup at all), whereas recomputing the one-ply negamax
-     * here always reflects the latest child TT state at decision time. The PV
-     * *display* (`principal_variation`) still walks `pv_child`.
+     * Plan rows mirror Pass 1 exactly ([recursive_search]): terminal
+     * draw/loss/win rows are Expanded with a fixed `Q` and `depth=+inf`;
+     * path-dependent draws (`isRepetition(1)` / `isHalfMoveDraw()` on
+     * `board_`'s own history) are Expanded draws; TT-hit children are Expanded
+     * with `clamp_q_upcoming_rep(Q)` and the child's stored `max_depth`; and
+     * TT-miss children are Unexpanded with the Leela FPU `Q` stand-in
+     * (`parent_Q - fpu_reduction * sqrt(cumulative_P)`). Unexpanded rows are
+     * fed into the solve — so `q_max` and the dual `K` match the search — but
+     * only Expanded rows are eligible for the final argmax.
      *
-     * Children never reached during search are scored as "we lose" so any
-     * TT-evaluated sibling outranks them; if NO child has a TT entry, the
-     * highest-P move wins via the P tiebreak. Falls back to `legal[0]` when
-     * the root itself was never expanded (UCI still needs a move), and to
-     * `chess::Move::NO_MOVE` only when there are no legal moves.
+     * Terminals carry no special override: a proven win/loss competes purely
+     * on allocation, the same as any other Expanded child.
+     *
+     * This deliberately does NOT use the persisted `pv_child`; the PV
+     * *display* (`principal_variation`) still walks `pv_child`, so the emitted
+     * PV may not start with this move.
+     *
+     * The `c_puct` / `fpu_reduction` used are those of the most recent
+     * `search()` (persisted in `last_params_`); before any search they are the
+     * `SearchParams{}` defaults. When the root is expanded but no child is
+     * Expanded (none reached, none terminal), the highest-`P` move wins. Falls
+     * back to `legal[0]` when the root itself was never expanded (UCI still
+     * needs a move), and to `chess::Move::NO_MOVE` only when there are no legal
+     * moves.
      *
      * Safe to call concurrently with a search in flight (acquire TT reads);
      * intended to be called after `quit()`/runners join.
@@ -1972,67 +1988,118 @@ public:
         const v2::MoveInfo* moves = arena_->moves_at(info.info_offset);
         if (num_moves == 0) return legal[0];
 
-        chess::Move best       = chess::Move{moves[0].move};
-        float       best_score = -std::numeric_limits<float>::infinity();
-        float       best_depth = -std::numeric_limits<float>::infinity();
-        float       best_P     = -1.0f;
+        // Root (Q, depth): `root_q` is the parent-POV Q that feeds the FPU
+        // stand-in for unexpanded children; `root_d` (= log N) is the total
+        // log-budget the allocator distributes across the children.
+        auto [root_q, root_d] = v2::unpack_qd(
+            v2::SearchArena::load_qd(root).qd_packed);
 
+        // ── Rebuild Pass-1 Plan rows for the root's children ─────────────
+        // Same classification order and `cumulative_P` accumulation as
+        // recursive_search's pass 1, so the FPU Q values (and hence the dual
+        // K / q_max) match the search's own allocation.
+        const float fpu_reduction = last_params_.fpu_reduction;
+        constexpr float kPosInf = std::numeric_limits<float>::infinity();
+        constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+
+        std::vector<detail::Plan> plans;
+        plans.reserve(num_moves);
+        std::vector<chess::Move> plan_moves;
+        plan_moves.reserve(num_moves);
+
+        float cumulative_P = 0.0f;
         for (uint16_t i = 0; i < num_moves; ++i) {
             const v2::MoveInfo& mi = moves[i];
             const chess::Move m{mi.move};
             const v2::TerminalKind tk = mi.terminal_kind();
-            const float mi_P = mi.P();
+            const float m_P = mi.P();
+            plan_moves.push_back(m);
 
-            float child_Q;
-            float child_depth = std::numeric_limits<float>::infinity();
-
+            // Position-only terminals: Expanded, fixed Q, depth=+inf.
             if (tk == v2::kTerminalDraw) {
-                child_Q = 0.0f;
-            } else if (tk == v2::kTerminalLossForChild) {
-                child_Q = -1.0f;  // child loses ⇒ we win
-            } else if (tk == v2::kTerminalWinForChild) {
-                // Syzygy: child is a TB win for STM-at-child ⇒ we lose.
-                child_Q = +1.0f;
-            } else {
-                chess::Board cb = board_;
-                cb.makeMove<true>(m);
-                // Plain 2-fold repetition draw on `board_`'s own history.
-                if (cb.isRepetition(1) || cb.isHalfMoveDraw()) {
-                    child_Q = 0.0f;
-                } else {
-                    const v2::TTEntry* ce =
-                        arena_->find(cb.hash(), v2::secondary_hash(cb));
-                    if (ce == nullptr) {
-                        // Never reached during search (or a 64-bit collision
-                        // masking the entry): score as "we lose" so any
-                        // TT-evaluated sibling outranks it. The P tiebreak
-                        // still picks the highest-prior move when no child
-                        // has a TT entry.
-                        child_Q     = +1.0f;
-                        child_depth = -std::numeric_limits<float>::infinity();
-                    } else {
-                        auto [q, d] = v2::unpack_qd(
-                            v2::SearchArena::load_qd(ce).qd_packed);
-                        child_Q     = detail::clamp_q_upcoming_rep(q, cb);
-                        child_depth = d;
-                    }
-                }
+                plans.push_back({detail::Mode::Expanded, m_P, 0.0f, kPosInf, 0.0f});
+                cumulative_P += m_P;
+                continue;
+            }
+            if (tk == v2::kTerminalLossForChild) {
+                plans.push_back({detail::Mode::Expanded, m_P, -1.0f, kPosInf, 0.0f});
+                cumulative_P += m_P;
+                continue;
+            }
+            if (tk == v2::kTerminalWinForChild) {
+                plans.push_back({detail::Mode::Expanded, m_P, +1.0f, kPosInf, 0.0f});
+                cumulative_P += m_P;
+                continue;
             }
 
-            const float score = -child_Q;
+            chess::Board cb = board_;
+            cb.makeMove<true>(m);
+
+            // Path-dependent draw (2-fold repetition / 50-move) on `board_`'s
+            // own history: Expanded draw, depth=+inf.
+            if (cb.isHalfMoveDraw() || cb.isRepetition(1)) {
+                plans.push_back({detail::Mode::Expanded, m_P, 0.0f, kPosInf, 0.0f});
+                cumulative_P += m_P;
+                continue;
+            }
+
+            if (const v2::TTEntry* ce =
+                    arena_->find(cb.hash(), v2::secondary_hash(cb))) {
+                // TT hit: Expanded, real Q + real depth from the child's entry.
+                auto [q, child_max_d] = v2::unpack_qd(
+                    v2::SearchArena::load_qd(ce).qd_packed);
+                q = detail::clamp_q_upcoming_rep(q, cb);
+                plans.push_back({detail::Mode::Expanded, m_P, q, child_max_d, 0.0f});
+                cumulative_P += m_P;
+                continue;
+            }
+
+            // TT miss: Unexpanded. Leela FPU stand-in, stored child-STM.
+            const float Q_eff_parent_pov =
+                root_q - fpu_reduction * std::sqrt(cumulative_P);
+            plans.push_back({detail::Mode::Unexpanded, m_P,
+                             /*Q=*/-Q_eff_parent_pov, /*depth=*/kNegInf, 0.0f});
+            cumulative_P += m_P;
+        }
+
+        // Run the same dual solve the descent uses, at the root's TT depth.
+        detail::compute_log_allocations(plans.data(),
+                                        static_cast<int>(plans.size()),
+                                        root_d, last_params_.c_puct);
+
+        // ── Argmax over Expanded rows by alloc (tiebreak: P, then depth) ──
+        int  best_i     = -1;
+        float best_alloc = kNegInf;
+        float best_P     = -1.0f;
+        float best_depth = kNegInf;
+        for (int i = 0; i < static_cast<int>(plans.size()); ++i) {
+            const detail::Plan& p = plans[i];
+            if (p.mode != detail::Mode::Expanded) continue;
             const bool better =
-                   score > best_score
-                || (score == best_score && child_depth > best_depth)
-                || (score == best_score && child_depth == best_depth
-                    && mi_P > best_P);
+                   p.alloc > best_alloc
+                || (p.alloc == best_alloc && p.P > best_P)
+                || (p.alloc == best_alloc && p.P == best_P
+                    && p.depth > best_depth);
             if (better) {
-                best_score = score;
-                best_depth = child_depth;
-                best_P     = mi_P;
-                best       = m;
+                best_alloc = p.alloc;
+                best_P     = p.P;
+                best_depth = p.depth;
+                best_i     = i;
             }
         }
-        return best;
+        if (best_i >= 0) return plan_moves[best_i];
+
+        // No Expanded child (root expanded but none reached / terminal):
+        // fall back to the highest-prior move.
+        int   fallback_i = 0;
+        float fallback_P = -1.0f;
+        for (int i = 0; i < static_cast<int>(plans.size()); ++i) {
+            if (plans[i].P > fallback_P) {
+                fallback_P = plans[i].P;
+                fallback_i = i;
+            }
+        }
+        return plan_moves[fallback_i];
     }
 
     /**
@@ -2725,6 +2792,12 @@ private:
     chess::Board board_;
     uint64_t     root_key_ = 0;
     bool         searched_since_reset_ = false;
+
+    // Descent tunables from the most recent `search()` launch. Persisted so
+    // `bestmove()` can reproduce the search's PUCT allocation (c_puct,
+    // fpu_reduction) when ranking the root's children. Defaults match the
+    // descent, so a `bestmove()` before any search still behaves sanely.
+    detail::SearchParams last_params_{};
 
     // NUMA topology (scanned once in the ctor) and the per-worker core
     // assignment derived from it. Owned here so the arena's parallel
