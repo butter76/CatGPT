@@ -110,11 +110,13 @@ export async function requestAnalysis(
 export interface TournamentEnginesInfo {
   cutechess: boolean;
   catgpt: boolean;
+  catgptOther: boolean;
   stockfish: boolean;
   lc0: boolean;
   syzygy: boolean;
   defaults: {
     catgptCommand: string;
+    catgptOtherCommand: string;
     stockfishCommand: string;
     lc0Command: string;
     syzygyPath: string;
@@ -122,6 +124,7 @@ export interface TournamentEnginesInfo {
   };
   defaultConfigs: {
     catgpt: EngineConfig;
+    catgptOther: EngineConfig;
     stockfish: EngineConfig;
     lc0: EngineConfig;
   };

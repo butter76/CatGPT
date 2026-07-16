@@ -26,6 +26,14 @@ export const LKS_NETWORK_PATH =
   process.env.CATGPT_ENGINE_PATH ||
   `${HOME}/CatGPT/S4.network`;
 
+/** Second CatGPT UCI variant (different binary + network) for tournaments. */
+export const LKS_UCI_OTHER_PATH =
+  process.env.LKS_UCI_OTHER_PATH ||
+  `${HOME}/CatGPT/cpp/build/bin/lks_uci_other`;
+
+export const LKS_NETWORK_OTHER_PATH =
+  process.env.LKS_NETWORK_OTHER_PATH || `${HOME}/CatGPT/S4_other.network`;
+
 export const STOCKFISH_PATH =
   process.env.STOCKFISH_PATH || `${HOME}/Stockfish/src/stockfish`;
 
@@ -80,11 +88,13 @@ function dirExists(p: string): boolean {
 export interface TournamentEnvAvailability {
   cutechess: boolean;
   catgpt: boolean;
+  catgptOther: boolean;
   stockfish: boolean;
   lc0: boolean;
   syzygy: boolean;
   defaults: {
     catgptCommand: string;
+    catgptOtherCommand: string;
     stockfishCommand: string;
     lc0Command: string;
     syzygyPath: string;
@@ -96,11 +106,13 @@ export function getTournamentEnvAvailability(): TournamentEnvAvailability {
   return {
     cutechess: isExecutable(CUTECHESS_CLI_PATH),
     catgpt: isExecutable(LKS_UCI_PATH),
+    catgptOther: isExecutable(LKS_UCI_OTHER_PATH),
     stockfish: isExecutable(STOCKFISH_PATH),
     lc0: isExecutable(LC0_TRT_PATH),
     syzygy: dirExists(SYZYGY_HOME),
     defaults: {
       catgptCommand: `${LKS_UCI_PATH} ${LKS_NETWORK_PATH}`,
+      catgptOtherCommand: `${LKS_UCI_OTHER_PATH} ${LKS_NETWORK_OTHER_PATH}`,
       stockfishCommand: STOCKFISH_PATH,
       lc0Command: defaultLc0Config().command,
       syzygyPath: SYZYGY_HOME,
@@ -115,6 +127,15 @@ export function defaultCatgptConfig(): EngineConfig {
   return {
     name: "CatGPT",
     command: `${LKS_UCI_PATH} ${LKS_NETWORK_PATH}`,
+    options: [],
+    initStrings: [],
+  };
+}
+
+export function defaultCatgptOtherConfig(): EngineConfig {
+  return {
+    name: "CatGPT Other",
+    command: `${LKS_UCI_OTHER_PATH} ${LKS_NETWORK_OTHER_PATH}`,
     options: [],
     initStrings: [],
   };
@@ -152,11 +173,13 @@ export function defaultLc0Config(): EngineConfig {
 
 export function defaultEngineConfigs(): {
   catgpt: EngineConfig;
+  catgptOther: EngineConfig;
   stockfish: EngineConfig;
   lc0: EngineConfig;
 } {
   return {
     catgpt: defaultCatgptConfig(),
+    catgptOther: defaultCatgptOtherConfig(),
     stockfish: defaultStockfishConfig(),
     lc0: defaultLc0Config(),
   };
