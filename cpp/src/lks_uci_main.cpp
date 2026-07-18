@@ -802,7 +802,7 @@ int main(int argc, char* argv[]) {
     const uint64_t lifetime_max_evals =
         cli_u64("--max-evals", "LKS_LIFETIME_MAX_EVALS", 1ULL << 27);
     const float delta_depth = cli_float("--delta-depth", "LKS_DELTA_DEPTH", 0.2f);
-    const float c_puct      = cli_float("--c-puct", "LKS_C_PUCT", 2.5f);
+    const float c_puct      = cli_float("--c-puct", "LKS_C_PUCT", 1.75f);
     const float clamp_step  = cli_float("--clamp-step", "LKS_CLAMP_STEP", 0.4f);
     const float wl_temp_white = cli_float("--wl-temp-white", "LKS_WL_TEMP_WHITE", 0.75f);
     const float wl_temp_black = cli_float("--wl-temp-black", "LKS_WL_TEMP_BLACK", 0.75f);
