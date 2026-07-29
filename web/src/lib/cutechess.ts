@@ -45,6 +45,18 @@ export const LC0_TRT_PATH =
 export const LC0_WEIGHTS_PATH =
   process.env.LC0_WEIGHTS_PATH || `${HOME}/lc0/build/release/BT4-1740.pb.gz`;
 
+/**
+ * Second Lc0 variant (different binary and/or weights) for Lc0-vs-Lc0
+ * tournaments, mirroring the CatGPT / CatGPT Other pair. Each part falls back
+ * to its primary counterpart, so overriding just the weights is enough to pit
+ * two nets against each other on the same build.
+ */
+export const LC0_TRT_OTHER_PATH =
+  process.env.LC0_TRT_OTHER_PATH || LC0_TRT_PATH;
+
+export const LC0_WEIGHTS_OTHER_PATH =
+  process.env.LC0_WEIGHTS_OTHER_PATH || LC0_WEIGHTS_PATH;
+
 // onnxruntime-gpu (TensorRT EP) + TensorRT + cuDNN + CUDA runtime libs. lc0
 // cannot pick these up via UCI, so they must be exported for the engine
 // process; we bake them into the launch command via `env`.
@@ -61,6 +73,9 @@ export const LC0_LD_LIBRARY_PATH =
     `${HOME}/CatGPT/.venv/lib/python3.12/site-packages/nvidia/cudnn/lib`,
     "/usr/local/cuda/lib64",
   ].join(":");
+
+export const LC0_LD_LIBRARY_OTHER_PATH =
+  process.env.LC0_LD_LIBRARY_OTHER_PATH || LC0_LD_LIBRARY_PATH;
 
 export const SYZYGY_HOME =
   process.env.SYZYGY_HOME || process.env.LKS_SYZYGY_PATH || "";
@@ -91,12 +106,14 @@ export interface TournamentEnvAvailability {
   catgptOther: boolean;
   stockfish: boolean;
   lc0: boolean;
+  lc0Other: boolean;
   syzygy: boolean;
   defaults: {
     catgptCommand: string;
     catgptOtherCommand: string;
     stockfishCommand: string;
     lc0Command: string;
+    lc0OtherCommand: string;
     syzygyPath: string;
     cutechessPath: string;
   };
@@ -109,12 +126,14 @@ export function getTournamentEnvAvailability(): TournamentEnvAvailability {
     catgptOther: isExecutable(LKS_UCI_OTHER_PATH),
     stockfish: isExecutable(STOCKFISH_PATH),
     lc0: isExecutable(LC0_TRT_PATH),
+    lc0Other: isExecutable(LC0_TRT_OTHER_PATH),
     syzygy: dirExists(SYZYGY_HOME),
     defaults: {
       catgptCommand: `${LKS_UCI_PATH} ${LKS_NETWORK_PATH}`,
       catgptOtherCommand: `${LKS_UCI_OTHER_PATH} ${LKS_NETWORK_OTHER_PATH}`,
       stockfishCommand: STOCKFISH_PATH,
       lc0Command: defaultLc0Config().command,
+      lc0OtherCommand: defaultLc0OtherConfig().command,
       syzygyPath: SYZYGY_HOME,
       cutechessPath: CUTECHESS_CLI_PATH,
     },
@@ -153,20 +172,53 @@ export function defaultStockfishConfig(): EngineConfig {
   };
 }
 
+// Everything goes in the launch command as CLI flags rather than UCI options,
+// for two reasons:
+//   1. LD_LIBRARY_PATH can't be set over UCI, so we wrap lc0 in `env`.
+//   2. `--backend-opts=gpu=0,fp16=true,batch=112` contains commas; the UI's
+//      option parser splits on commas, which would mangle it into three bogus
+//      options. Keeping it as a flag avoids that entirely.
+function lc0Command(
+  binary: string,
+  weights: string,
+  ldLibraryPath: string
+): string {
+  return (
+    `env LD_LIBRARY_PATH=${ldLibraryPath} ${binary} ` +
+    `--backend=onnx-trt --weights=${weights} ` +
+    `--minibatch-size=112 --backend-opts=gpu=0,fp16=true,batch=112`
+  );
+}
+
+// The `legacy` time manager's per-ply opening-book bonus (default 0.25). It
+// only scales the first search of a game and is capped at 12 plies, so with
+// our books the first move gets 1 + 1.8 + 0.4*12 = 7.6x the even time split.
+// It has to be set as a sub-parameter of the whole TimeManager option, and as
+// a UCI option rather than a CLI flag: writeEnginesJson wraps `command` in a
+// /bin/sh script, where the unquoted parentheses are a syntax error.
+const LC0_TIME_MANAGER_OPTION = {
+  name: "TimeManager",
+  value: "legacy(book-ply-bonus=0.4)",
+};
+
 export function defaultLc0Config(): EngineConfig {
-  // Everything goes in the launch command as CLI flags rather than UCI
-  // options, for two reasons:
-  //   1. LD_LIBRARY_PATH can't be set over UCI, so we wrap lc0 in `env`.
-  //   2. `--backend-opts=gpu=0,fp16=true,batch=112` contains commas; the UI's
-  //      option parser splits on commas, which would mangle it into three
-  //      bogus options. Keeping it as a flag avoids that entirely.
   return {
     name: "Lc0",
-    command:
-      `env LD_LIBRARY_PATH=${LC0_LD_LIBRARY_PATH} ${LC0_TRT_PATH} ` +
-      `--backend=onnx-trt --weights=${LC0_WEIGHTS_PATH} ` +
-      `--minibatch-size=112 --backend-opts=gpu=0,fp16=true,batch=112`,
-    options: [],
+    command: lc0Command(LC0_TRT_PATH, LC0_WEIGHTS_PATH, LC0_LD_LIBRARY_PATH),
+    options: [LC0_TIME_MANAGER_OPTION],
+    initStrings: [],
+  };
+}
+
+export function defaultLc0OtherConfig(): EngineConfig {
+  return {
+    name: "Lc0 Other",
+    command: lc0Command(
+      LC0_TRT_OTHER_PATH,
+      LC0_WEIGHTS_OTHER_PATH,
+      LC0_LD_LIBRARY_OTHER_PATH
+    ),
+    options: [LC0_TIME_MANAGER_OPTION],
     initStrings: [],
   };
 }
@@ -176,12 +228,14 @@ export function defaultEngineConfigs(): {
   catgptOther: EngineConfig;
   stockfish: EngineConfig;
   lc0: EngineConfig;
+  lc0Other: EngineConfig;
 } {
   return {
     catgpt: defaultCatgptConfig(),
     catgptOther: defaultCatgptOtherConfig(),
     stockfish: defaultStockfishConfig(),
     lc0: defaultLc0Config(),
+    lc0Other: defaultLc0OtherConfig(),
   };
 }
 

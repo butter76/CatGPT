@@ -113,12 +113,14 @@ export interface TournamentEnginesInfo {
   catgptOther: boolean;
   stockfish: boolean;
   lc0: boolean;
+  lc0Other: boolean;
   syzygy: boolean;
   defaults: {
     catgptCommand: string;
     catgptOtherCommand: string;
     stockfishCommand: string;
     lc0Command: string;
+    lc0OtherCommand: string;
     syzygyPath: string;
     cutechessPath: string;
   };
@@ -127,6 +129,7 @@ export interface TournamentEnginesInfo {
     catgptOther: EngineConfig;
     stockfish: EngineConfig;
     lc0: EngineConfig;
+    lc0Other: EngineConfig;
   };
 }
 

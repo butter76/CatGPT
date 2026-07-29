@@ -239,7 +239,13 @@ function optionsToString(opts?: { name: string; value: string }[]): string {
   return opts.map((o) => `${o.name}=${o.value}`).join(", ");
 }
 
-type PresetKey = "catgpt" | "catgpt_other" | "stockfish" | "lc0" | "custom";
+type PresetKey =
+  | "catgpt"
+  | "catgpt_other"
+  | "stockfish"
+  | "lc0"
+  | "lc0_other"
+  | "custom";
 
 interface EnginePreset {
   key: PresetKey;
@@ -273,6 +279,12 @@ function buildPresets(info: TournamentEnginesInfo | null): EnginePreset[] {
       label: "Lc0 (onnx-trt)",
       available: info?.lc0,
       config: info?.defaultConfigs.lc0,
+    },
+    {
+      key: "lc0_other",
+      label: "Lc0 Other (onnx-trt)",
+      available: info?.lc0Other,
+      config: info?.defaultConfigs.lc0Other,
     },
     { key: "custom", label: "Custom" },
   ];
