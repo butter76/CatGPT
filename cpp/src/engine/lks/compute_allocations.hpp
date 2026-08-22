@@ -13,11 +13,11 @@
  *   is strictly decreasing in K. Output is log N_i per child.
  *
  *   φ(N) is the exploration growth law: a piecewise power law that grows
- *   as N^0.72 below the crossover N0 = e^10 and as N^1 above it, with the
- *   two branches continuous at N0 and the lower branch anchored to the
- *   old uniform N^(2/3) law at N=400. Define w = c_puct * φ(N) / 3; every
- *   N-dependent quantity below derives from w, so the solver is agnostic
- *   to the exact φ.
+ *   as N^0.72 below the caller-supplied crossover N0 and as N^1 above it,
+ *   with the two branches continuous at N0 and the lower branch anchored
+ *   to the old uniform N^(2/3) law at N=400. Define w = c_puct * φ(N) / 3;
+ *   every N-dependent quantity below derives from w, so the solver is
+ *   agnostic to the exact φ.
  *
  * Solver: bracketed Halley in delta = K - q_max. The bracket is
  *   [lo, hi] = [0, w / N]
@@ -149,7 +149,8 @@ struct Plan {
  * keep the release-build hot path free of the extra exp() loop.
  */
 inline void compute_log_allocations(Plan* plans, int M,
-                                    float depth, float c_puct) noexcept
+                                   float depth, float c_puct,
+                                   float phi_cross_depth = 10.0f) noexcept
 {
     if (M <= 0) return;
 
@@ -174,8 +175,8 @@ inline void compute_log_allocations(Plan* plans, int M,
     const double tol_g  = 1.0e-6 * N;
 
     // Piecewise log-exploration law φ(N), replacing the old uniform N^(2/3):
-    //   φ(N) = A * N^0.72   for N <= e^10   (kCrossDepth = log N0)
-    //   φ(N) = B * N        for N >= e^10
+    //   φ(N) = A * N^0.72   for N <= N0   (kCrossDepth = log N0)
+    //   φ(N) = B * N        for N >= N0
     // The two branches are continuous at the crossover, and the lower
     // branch is anchored to the old N^(2/3) value at N=400 (so a c_puct
     // tuned under the old law stays meaningfully calibrated). A and B are
@@ -183,10 +184,20 @@ inline void compute_log_allocations(Plan* plans, int M,
     // overflow that φ = B*N invites at large depth.
     //
     //   log A = (2/3)*log400 - 0.72*log400,
-    //   log φ(e^10)_lower = log A + 0.72*10,  log B = log φ(e^10) - 10.
-    constexpr double kCrossDepth = 10.0;                    // log N0, N0 = e^10
-    constexpr double kLoExp      = 0.72;                    // exponent for N <= e^10
-    constexpr double kHiExp      = 1.0;                     // exponent for N >= e^10
+    //   log φ(N0)_lower = log A + 0.72*log N0,  log B = log φ(N0) - log N0.
+    //
+    // The crossover is a caller-supplied parameter rather than a constant
+    // so it can be A/B-tested. Continuity holds for ANY value because the
+    // upper branch is anchored at the lower branch's value AT the
+    // crossover; setting kCrossDepth == kRefDepth collapses the N^0.72
+    // segment to a point, making the law linear over the whole practical
+    // range. Note that in that regime the dual d* becomes independent of
+    // N (see the `hi = w/N` bracket below, which turns constant), so every
+    // child takes a fixed FRACTION of its parent's budget and ply-depth
+    // grows linearly in log N instead of sub-logarithmically.
+    const     double kCrossDepth = static_cast<double>(phi_cross_depth);
+    constexpr double kLoExp      = 0.72;                    // exponent below the crossover
+    constexpr double kHiExp      = 1.0;                     // exponent above the crossover
     constexpr double kRefDepth   = 5.9914645471079799;      // log 400 (anchor)
     constexpr double kOldExp     = 2.0 / 3.0;               // old uniform exponent
 

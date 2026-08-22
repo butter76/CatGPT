@@ -86,6 +86,7 @@ using catgpt::lks::LksSearchConfig;
 using catgpt::lks::detail::Mode;
 using catgpt::lks::detail::Plan;
 using catgpt::lks::detail::compute_log_allocations;
+using catgpt::lks::detail::SearchParams;
 
 constexpr float kPosInf = std::numeric_limits<float>::infinity();
 
@@ -177,15 +178,17 @@ struct RootSnapshot {
  * arena reads go through `find` / `load_*` which provide the necessary
  * acquire semantics.
  *
- * `c_puct` and `fpu_reduction` should match the values supplied in
- * LksSearchConfig.params so the displayed allocations track what the
- * descent is actually doing.
+ * `params` should be the same LksSearchConfig.params the search is
+ * running with, so the displayed allocations track what the descent is
+ * actually doing. `c_puct`, `fpu_reduction` and `phi_cross_depth` all
+ * feed the reproduction.
  */
 bool snapshot_root(const LksSearch& s,
-                   float c_puct,
-                   float fpu_reduction,
+                   const SearchParams& params,
                    RootSnapshot& out)
 {
+    const float c_puct        = params.c_puct;
+    const float fpu_reduction = params.fpu_reduction;
     using namespace catgpt::v2;
     const TTEntry* root = s.arena().find(s.root_key(), secondary_hash(s.board()));
     if (!root) return false;
@@ -245,7 +248,7 @@ bool snapshot_root(const LksSearch& s,
     const float depth_for_alloc =
         (std::isfinite(md) && md > 0.1f) ? md : 0.1f;
     compute_log_allocations(plans.data(), static_cast<int>(plans.size()),
-                            depth_for_alloc, c_puct);
+                            depth_for_alloc, c_puct, params.phi_cross_depth);
 
     // Softmax-normalize the log allocations into [0, 1] weights. Drop
     // -inf plans (e.g. P == 0) from the sum but keep them with weight 0.
@@ -398,8 +401,7 @@ int main(int argc, char* argv[]) {
         cfg.on_uci_line = [](std::string_view) {};
 
         // Capture descent-time tunables BEFORE moving cfg into search().
-        const float c_puct        = cfg.params.c_puct;
-        const float fpu_reduction = cfg.params.fpu_reduction;
+        const SearchParams params = cfg.params;
 
         search.search(std::move(cfg));
 
@@ -410,7 +412,7 @@ int main(int argc, char* argv[]) {
         RootSnapshot snap;
         const auto t_phase1 = std::chrono::steady_clock::now();
         while (search.is_searching()) {
-            if (snapshot_root(search, c_puct, fpu_reduction, snap)) break;
+            if (snapshot_root(search, params, snap)) break;
             if (std::chrono::steady_clock::now() - t_phase1
                 > std::chrono::seconds(60)) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -428,7 +430,7 @@ int main(int argc, char* argv[]) {
         while (search.is_searching()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             RootSnapshot tmp;
-            if (!snapshot_root(search, c_puct, fpu_reduction, tmp)) continue;
+            if (!snapshot_root(search, params, tmp)) continue;
             const auto now      = std::chrono::steady_clock::now();
             const auto since    = now - last_emit_t;
             const bool changed  = tmp.depth_centi != last_depth_centi
@@ -445,7 +447,7 @@ int main(int argc, char* argv[]) {
 
         // ── Phase 3: final snapshot + bestmove ──────────────────────
         RootSnapshot final_snap;
-        if (snapshot_root(search, c_puct, fpu_reduction, final_snap)) {
+        if (snapshot_root(search, params, final_snap)) {
             emit_json("search_complete", final_snap);
         }
 

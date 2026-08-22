@@ -91,13 +91,14 @@
  *       4. Pass 1: classify children into a local Plan vector
  *          (terminal / path-dep draw / TT-hit / Unexpanded). Halley
  *          allocator fills `alloc` in place.
- *       5. Pass 2: Expanded children fork when `alloc > p.depth`;
- *          Unexpanded children expand only on iter 0 via force
- *          (top `hdr->force_expand` priors — a per-position dynamic
- *          count computed at first-eval from a temp-1.0 policy via
- *          a 95%-of-modified-entropy rule, capped at 8 — or all
- *          Unexpanded when `depth > depth_floor +
- *          log(force_all_unexpanded_log_arg)`).
+ *       5. Pass 2: the clamped allocate+fork loop. Expanded children
+ *          fork when `alloc > p.depth`; Unexpanded children expand only
+ *          on iter 0 via force (top `hdr->force_expand` priors — a
+ *          per-position dynamic count computed at first-eval from a
+ *          temp-1.0 policy via a 95%-of-modified-entropy rule, capped
+ *          at 8 — or all Unexpanded when `depth > depth_floor +
+ *          log(force_all_unexpanded_log_arg)`, or all Unexpanded once
+ *          `depth >= ab_min_depth`).
  *          Pre-mark `Mode::Expanded`
  *          and spawn a child `recursive_search` via `lf::fork`, passing
  *          `&plan` as the out-param. First fork
@@ -106,13 +107,30 @@
  *          children. Each child writes its rolled-up `(Q, depth)`
  *          straight back into the parent's plan row — no post-join TT
  *          re-read.
- *       6. Rollup: parent's Q is the negamax of children's Q
+ *       6. Alpha-beta overlay: a PHASE loop wraps step 5, running it up
+ *          to three times with different fork-eligibility sets and child
+ *          windows. Admitted only at `depth >= ab_min_depth` and only
+ *          when every plan row is already Expanded, so the alpha-beta
+ *          region is a shell near the root; below the threshold a node
+ *          ignores its window entirely and hands the full window down.
+ *          Phase A searches the current best child alone with the node's
+ *          own window and cuts if it reaches beta. Phase B scouts every
+ *          sibling with a null window of half-width `ab_eps`, and
+ *          returns early if they all fail low — that is the saving.
+ *          A sibling that beats alpha means the ordering was wrong, so
+ *          Phase C restores the pre-Phase-A snapshot of the plan rows
+ *          and re-runs step 5 verbatim over all children. A node
+ *          admitted with a null window that exits via Phase A or B has
+ *          rolled up a BOUND, so it skips the TT write in step 8 (see
+ *          `ab_suppress_tt`).
+ *       7. Rollup: parent's Q is the negamax of children's Q
  *          (`Q_new = max_i(-child_Q_i)`) over Expanded plans
  *          (terminal / path-dep draws contribute fixed Q; forked
  *          children contribute the values their own rollup wrote into
  *          the plan).
- *       7. `update_qd` with the new (Q, depth); also forward (Q, depth)
- *          to our caller through `*out`.
+ *       8. `update_qd` with the new (Q, depth) unless suppressed as a
+ *          bound; either way forward (Q, depth) to our caller through
+ *          `*out`.
  */
 
 #ifndef CATGPT_ENGINE_LKS_LKS_SEARCH_HPP
@@ -201,9 +219,11 @@ struct SearchParams {
     // PUCT allocation constant. Feeds Halley-in-delta dual solve:
     //   log N_i = log P_i + log(c_puct/3) + log φ(N) - log(d + Δ_i),
     // where d = K - q_max, Δ_i = q_max - q_i, q_i = -Q_i, and φ(N) is the
-    // piecewise exploration-growth law (N^0.72 below e^10, N^1 above; see
-    // compute_allocations.hpp). c_puct stays calibrated to the old N^(2/3)
-    // law at N=400, where the new φ is anchored.
+    // piecewise exploration-growth law (N^0.72 below `phi_cross_depth`,
+    // N^1 above; see compute_allocations.hpp). c_puct is calibrated to the
+    // old N^(2/3) law at N=400, where φ is anchored — so lowering
+    // `phi_cross_depth` toward log(400) widens allocations well above the
+    // anchor (~3.1x more φ at depth 12) and wants c_puct retuned down.
     float c_puct = 1.75f;
 
     // FPU reduction. For unexpanded children we synthesize a parent-POV Q via
@@ -233,6 +253,44 @@ struct SearchParams {
     // Iter-0 clamp loop: force-expand every Unexpanded child (not just the
     // top hdr->force_expand priors) when depth > depth_floor + log(this).
     float force_all_unexpanded_log_arg = 60.0f;
+
+    // ── Alpha-beta overlay (see the phase loop in recursive_search) ──
+    // Master switch. With this false the descent is exactly the original
+    // single clamp loop over all children, so it doubles as the A/B
+    // control arm.
+    bool ab_enable = true;
+
+    // A node runs the alpha-beta phases only at `depth >= ab_min_depth`
+    // (and only when every child is already Expanded). Below the
+    // threshold a node ignores its incoming (alpha, beta) entirely and
+    // hands the full window down, so window information dies here and the
+    // alpha-beta region is a shell near the root. Children are always
+    // strictly shallower than their parent (target_depth <= p.alloc <
+    // depth, since sum exp(alloc_i) == N), so the shell never straddles.
+    // Default log(400); expect to lower it.
+    float ab_min_depth = 5.9914645f;
+
+    // Null-window half-width. Q is continuous, so there is no "alpha + 1":
+    // a scout searches the window (alpha, alpha + ab_eps) and any child
+    // exceeding alpha by more than this counts as a failed scout.
+    float ab_eps = 1e-5f;
+
+    // Crossover depth of the exploration-growth law φ(N) in
+    // compute_allocations.hpp (φ ∝ N^0.72 below, φ ∝ N above). Held
+    // separate from the ab_* knobs so the widening it causes can be
+    // measured — and c_puct retuned — independently of the alpha-beta
+    // change. 10.0f reproduces the pre-existing law; 5.9914645f (log 400)
+    // makes the law linear across the whole practical range.
+    float phi_cross_depth = 5.9914645f;
+
+    // Force-expand every Unexpanded child once a node reaches
+    // `ab_min_depth`, in addition to the depth_floor rule above. Without
+    // this, a confident node (low variance ⇒ high depth_floor) with more
+    // than hdr->force_expand legal moves can sit above ab_min_depth
+    // forever with Unexpanded children and never satisfy the alpha-beta
+    // precondition. Costs evals on wide nodes; separately switchable so
+    // the trade can be measured.
+    bool ab_force_all_at_min_depth = true;
 };
 
 }  // namespace detail
@@ -629,7 +687,7 @@ inline v2::TerminalKind classify_terminal(chess::Board& child_board,
  *   - pool, evaluator, sem
  *
  * Per-search (reset by worker_main at the start of every search):
- *   - stop, evals, tt_claims, depth
+ *   - stop, evals, tt_claims, depth, ab_*
  *
  * Declaration order matters for safe destruction:
  *   sem        -> destroyed first  (no waiters by then; runners joined)
@@ -656,6 +714,33 @@ struct WorkerSearch {
     std::atomic<uint64_t> evals{0};
     std::atomic<uint64_t> tt_claims{0};
     std::atomic<float>    depth{0.0f};
+
+    // ── Alpha-beta overlay counters (per-search, relaxed) ──
+    // `attempts` counts nodes that cleared the depth threshold, i.e. every
+    // node that *could* have run the phases; `skip_unexpanded` counts how
+    // many of those were rejected by the "all children Expanded"
+    // precondition. The remaining three are the three exits from the
+    // phases: a Phase A cutoff (best child alone already beat beta), a
+    // Phase B early return (every scout failed low, best child stands),
+    // and a fallback (some scout beat alpha, so the alpha-beta work was
+    // discarded and the original loop ran).
+    std::atomic<uint64_t> ab_attempts{0};
+    std::atomic<uint64_t> ab_skip_unexpanded{0};
+    std::atomic<uint64_t> ab_cutoff_a{0};
+    std::atomic<uint64_t> ab_cutoff_b{0};
+    std::atomic<uint64_t> ab_early_return{0};
+    std::atomic<uint64_t> ab_fallback{0};
+
+    // High-water mark of `rec_depth`. Worth watching because libfork
+    // resumes an unstolen fork inline, so recursion depth translates
+    // directly into nested machine frames on one worker's stack — and
+    // `kRecursiveDepthLimit` frames of this coroutine is the same order
+    // of magnitude as a default 8 MB stack. Measured at ~45 with and
+    // without the alpha-beta overlay, which is what rules depth OUT as
+    // the cause of the stack pressure Phase A creates (see the Phase A
+    // note in Pass 2): the overlay concentrates frames on one stack by
+    // forking a single child, it does not descend further.
+    std::atomic<uint32_t> max_rec_depth{0};
 
     std::jthread runner;
 
@@ -737,6 +822,18 @@ struct RecurseContext {
  * without a second TT probe. Abort paths intentionally leave `*out`
  * untouched — the parent's own `should_abort()` check fires in the
  * same iteration and skips its rollup before the stale row is read.
+ *
+ * `alpha` / `beta` are this node's search window in parent-POV Q units
+ * ([-1, +1] at the root). They are consulted ONLY at nodes that pass the
+ * alpha-beta admission test (see the phase loop in Pass 2); every other
+ * node ignores them completely and hands the full window to its children.
+ * A node whose window is narrower than `2 * ab_eps` was dispatched as a
+ * scout, and when such a node exits through the alpha-beta phases its
+ * rolled-up Q is a bound rather than a value — so it is handed to the
+ * caller through `*out` but deliberately NOT written to the TT. Note that
+ * `*out` always carries the node's TARGET `depth`, bound or not: the
+ * caller's fork gate is `alloc > p.depth`, so reporting anything smaller
+ * would leave the gate open and re-fork this node every clamp iteration.
  */
 inline constexpr uint32_t kRecursiveDepthLimit = 196;
 
@@ -761,9 +858,21 @@ inline constexpr auto recursive_search =
        float depth,
        uint32_t rec_depth,
        bool pv_mode,
+       float alpha,
+       float beta,
        Plan* out) -> lf::task<void>
 {
     if (ctx->w->should_abort()) co_return;
+
+    // Relaxed max-tracking; see WorkerSearch::max_rec_depth for why the
+    // high-water mark matters. Contended only while the mark is rising.
+    for (uint32_t seen = ctx->w->max_rec_depth.load(std::memory_order_relaxed);
+         rec_depth > seen;) {
+        if (ctx->w->max_rec_depth.compare_exchange_weak(
+                seen, rec_depth, std::memory_order_relaxed)) {
+            break;
+        }
+    }
 
     const uint64_t key = board.hash();
     const uint32_t sec = v2::secondary_hash(board);
@@ -1126,7 +1235,9 @@ inline constexpr auto recursive_search =
     //      PV. If any plan is upgraded we recompute allocations and
     //      re-test the gate in-place this same iteration; we break only
     //      once the state is converged AND no deeper entry was found.
-    //   3. Expanded plans fork when alloc > p.depth at
+    //   3. Expanded plans that are ELIGIBLE in the current phase (see the
+    //      alpha-beta overlay below; in the default phase that is all of
+    //      them) fork when alloc > p.depth at
     //      min(alloc, p.depth + clamp_step * jitter), where jitter is
     //      drawn uniformly from [0.5, 1.5] per fork via
     //      clamp_step_jitter() (Lazy-SMP variation). Unexpanded plans never
@@ -1134,7 +1245,8 @@ inline constexpr auto recursive_search =
     //      `hdr->force_expand` Unexpanded priors (per-position dynamic
     //      count, computed at first-eval from a temp-1.0 policy), or
     //      all Unexpanded when `depth > depth_floor +
-    //      log(force_all_unexpanded_log_arg)`, at recursion depth p.alloc.
+    //      log(force_all_unexpanded_log_arg)` or `depth >= ab_min_depth`,
+    //      at recursion depth p.alloc.
     //      Children write (Q, depth) back through `&p`.
     //
     // PV-mode overlay (only when this coroutine runs with pv_mode=true):
@@ -1171,6 +1283,78 @@ inline constexpr auto recursive_search =
     // we flip the row to Expanded immediately before forking. Abort
     // paths leave the row stale but the post-iter should_abort()
     // check below skips later rollup before any stale row is observed.
+    //
+    // Alpha-beta overlay (the PHASE loop wrapping the clamp loop):
+    //
+    //   Admission requires ab_enable, `depth >= ab_min_depth`, and every
+    //   plan row already Mode::Expanded. That last condition is what keeps
+    //   the alpha-beta phases clean rather than merely safe: with no
+    //   Unexpanded rows, Phases A and B never touch the iter-0
+    //   force-expand branch at all, so they are pure Expanded-set loops
+    //   with no iteration-0 special casing.
+    //
+    //   A node that is admitted runs the same clamp loop up to three
+    //   times, differing only in which rows may fork (`eligible`) and what
+    //   window their children get:
+    //
+    //     Phase A (best child alone). eligible = {ab_best_idx}, the
+    //       argmax_i(-plans[i].Q). Children get (-beta, -alpha). On exit
+    //       alpha rises to this child's value; if that reaches beta the
+    //       node fails high and we go straight to rollup.
+    //       Phase A has two measured costs, both from forking exactly one
+    //       child. It halves GPU batch occupancy (one eval in flight
+    //       where the un-phased loop had the whole sibling set), and
+    //       because a lone fork leaves nothing for a peer worker to
+    //       steal, the child's entire subtree runs inline on this
+    //       worker's stack instead of being spread across workers — so
+    //       stack headroom, not just throughput, pays for Phase A. That
+    //       margin is thin: an -O1 build (much fatter frames than the
+    //       shipped -O3) overflows an 8 MB stack here on roughly one run
+    //       in six, while raising RLIMIT_STACK to 256 MB is clean. Note
+    //       `rec_depth` is NOT the culprit — it peaks around 45 against
+    //       a kRecursiveDepthLimit of 196 either way (see
+    //       WorkerSearch::max_rec_depth).
+    //     Phase B (scout the rest). eligible = everything else. Children
+    //       get the null window (-(alpha + ab_eps), -alpha). If every
+    //       scout comes back at or below alpha, the best child stands and
+    //       we go straight to rollup. A scout that beats alpha means the
+    //       move ordering was wrong.
+    //       Two things about Phase B are worth knowing before tuning it.
+    //       First, it saves nothing at a threshold where the children
+    //       land below it: a scout child under ab_min_depth discards the
+    //       null window and searches in full, so Phase B pays for exact
+    //       values it then only compares against alpha. All the measured
+    //       pruning comes from Phase A cutoffs (~45% of admitted nodes),
+    //       which skip Phase B entirely. Second, ab_best_idx is picked by
+    //       argmax over ALREADY-SEARCHED Q, not by a static heuristic, so
+    //       the ordering is near-perfect by construction and scouts
+    //       almost never fail — hence a fallback rate around 0.01%, and
+    //       hence a fail-high at a full-window node (ab_cutoff_b) is
+    //       reachable but vanishingly rare, since if any child clears
+    //       beta it is essentially always the one Phase A already tried.
+    //     Phase C (fallback). eligible = all, children get the full
+    //       window, alpha/beta ignored. Reached either because the node
+    //       was never admitted, or because a Phase B scout beat alpha. In
+    //       the latter case the pre-Phase-A snapshot of `plans` is
+    //       restored first, so Phase C is exactly the original loop
+    //       running on the original state — no partially-scouted rows
+    //       carrying fail-soft values that would distort its allocation.
+    //
+    //   Only `is_settled` is restricted to eligible rows;
+    //   compute_log_allocations still runs over ALL of them, since the
+    //   dual solve conserves the node's total budget N and reads only P
+    //   and Q. Restricting the settle test is what lets Phase A converge
+    //   at all: the excluded siblings still have alloc > depth.
+    //
+    //   A scout's rolled-up Q is a bound, not a value, so a node entered
+    //   with a null window that exits through Phase A or B does not write
+    //   the TT (see `ab_suppress_tt` at the rollup). It still writes
+    //   `*out` with its target depth — see the note on the function's doc
+    //   comment about why the two must decouple.
+    //
+    // True iff the alpha-beta phases produced this node's value AND our
+    // caller handed us a null window, i.e. the rollup below is a bound.
+    bool ab_suppress_tt = false;
     {
         const float clamp_step  = ctx->params->clamp_step;
         const float break_eps   = ctx->params->break_eps;
@@ -1199,6 +1383,86 @@ inline constexpr auto recursive_search =
 
         int iter = 0;
 
+        // ── alpha-beta admission ─────────────────────────────────────
+        const float ab_eps = ctx->params->ab_eps;
+        // A window no wider than one scout step means our caller
+        // dispatched us AS a scout, so whatever we roll up is a bound.
+        const bool zero_window_in = (beta - alpha) <= 2.0f * ab_eps;
+        const bool ab_depth_ok =
+            ctx->params->ab_enable && depth >= ctx->params->ab_min_depth;
+        // Every row Expanded is the precondition that keeps Phases A and B
+        // free of the iter-0 force-expand branch. Terminal / path-dep-draw
+        // rows count as Expanded (Pass 1 marks them so), which is correct:
+        // their Q is exact and needs no expansion.
+        bool ab_all_expanded = true;
+        for (const Plan& p : plans) {
+            if (p.mode != Mode::Expanded) { ab_all_expanded = false; break; }
+        }
+        const bool ab_node = ab_depth_ok && ab_all_expanded && num_moves > 0;
+        if (ab_depth_ok) {
+            ctx->w->ab_attempts.fetch_add(1, std::memory_order_relaxed);
+            if (!ab_all_expanded) {
+                ctx->w->ab_skip_unexpanded.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
+        }
+
+        // Phase identity. kPhaseAll is both the not-admitted path and the
+        // fallback target, and running it alone reproduces the original
+        // single clamp loop exactly.
+        enum : int { kPhaseBest = 0, kPhaseScout = 1, kPhaseAll = 2 };
+        int   phase       = ab_node ? kPhaseBest : kPhaseAll;
+        int   ab_best_idx = -1;
+        float node_alpha  = alpha;
+        std::vector<Plan> ab_snapshot;
+
+        if (ab_node) {
+            float best_neg_q = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < static_cast<int>(num_moves); ++i) {
+                const float neg_q = -plans[i].Q;
+                if (neg_q > best_neg_q) {
+                    best_neg_q  = neg_q;
+                    ab_best_idx = i;
+                }
+            }
+            // Snapshot so a failed scout can hand Phase C the original
+            // state rather than rows carrying fail-soft scout bounds,
+            // whose depressed Q would shrink their allocation and stop
+            // Phase C from re-searching the very move that just beat
+            // alpha.
+            ab_snapshot = plans;
+        }
+        if (ab_best_idx < 0) phase = kPhaseAll;
+
+        // Which rows may fork in the current phase.
+        auto eligible = [&](int i) -> bool {
+            if (phase == kPhaseBest)  return i == ab_best_idx;
+            if (phase == kPhaseScout) return i != ab_best_idx;
+            return true;
+        };
+
+        // Window handed to children forked in the current phase, already
+        // negated into the child's own POV.
+        auto child_window = [&]() -> std::pair<float, float> {
+            if (phase == kPhaseBest)  return {-beta, -node_alpha};
+            if (phase == kPhaseScout) return {-(node_alpha + ab_eps),
+                                              -node_alpha};
+            return {-1.0f, 1.0f};
+        };
+
+        // Best parent-POV value among the rows Phase B scouts. -inf when
+        // there are none.
+        auto best_scout_value = [&]() -> float {
+            float best_v = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < static_cast<int>(num_moves); ++i) {
+                if (i == ab_best_idx) continue;
+                const Plan& p = plans[i];
+                if (p.mode != Mode::Expanded) continue;
+                best_v = std::max(best_v, -p.Q);
+            }
+            return best_v;
+        };
+
         // PV pick over Expanded plans (the parent-POV best child). Used by
         // both the break gate and the per-plan force-fork below. Only
         // meaningful at iter > 0 in pv_mode; returns -1 otherwise. Captures
@@ -1219,12 +1483,21 @@ inline constexpr auto recursive_search =
             return idx;
         };
 
-        // Convergence test: every Expanded plan is within break_eps of its
-        // alloc AND (in pv_mode) some isPV plan's parent-POV score is within
-        // kPvQEps of the best Expanded child's score.
+        // Convergence test: every ELIGIBLE Expanded plan is within
+        // break_eps of its alloc AND (in pv_mode) some isPV plan's
+        // parent-POV score is within kPvQEps of the best Expanded child's
+        // score.
+        //
+        // The eligibility restriction is load-bearing, not cosmetic: rows
+        // excluded from the current phase are untouched by it and still
+        // have alloc > depth, so scanning them would make Phase A and
+        // Phase B unable to converge at all. The PV clause below stays
+        // global — PV convergence is a property of the whole node.
         auto is_settled = [&](int pv_idx) -> bool {
-            for (const Plan& p : plans) {
+            for (int i = 0; i < static_cast<int>(num_moves); ++i) {
+                const Plan& p = plans[i];
                 if (p.mode != Mode::Expanded) continue;
+                if (!eligible(i)) continue;
                 if (p.alloc - p.depth > break_eps) return false;
             }
             if (!pv_mode) return true;
@@ -1272,10 +1545,16 @@ inline constexpr auto recursive_search =
             return refreshed;
         };
 
+        // ── phase loop ───────────────────────────────────────────────
+        // One pass for a non-admitted node (kPhaseAll); otherwise
+        // kPhaseBest -> kPhaseScout -> (rollup | kPhaseAll).
+        for (;;) {
+        iter = 0;
         for (; iter < max_iters; ++iter) {
             compute_log_allocations(plans.data(),
                                     static_cast<int>(plans.size()),
-                                    depth, ctx->params->c_puct);
+                                    depth, ctx->params->c_puct,
+                                    ctx->params->phi_cross_depth);
 
             int pv_idx = recompute_pv_idx();
 
@@ -1293,19 +1572,36 @@ inline constexpr auto recursive_search =
                 // between the probe and here, so the TT state is stable.
                 compute_log_allocations(plans.data(),
                                         static_cast<int>(plans.size()),
-                                        depth, ctx->params->c_puct);
+                                        depth, ctx->params->c_puct,
+                                        ctx->params->phi_cross_depth);
                 pv_idx = recompute_pv_idx();
                 if (is_settled(pv_idx)) break;   // refreshed but still converged
                 // else: fall through to the fork loop with refreshed state.
             }
 
+            // The ab_min_depth clause makes the alpha-beta precondition
+            // self-fulfilling: a node that reaches the threshold expands
+            // all of its children on that visit, so the NEXT visit finds
+            // every row Expanded and can run the phases. Without it a
+            // low-variance node (high depth_floor) with more children than
+            // hdr->force_expand would sit above the threshold forever with
+            // Unexpanded rows.
             const bool force_all_unexpanded =
                 (iter == 0)
-                && (depth > depth_floor + std::log(force_all_log_arg));
+                && ((depth > depth_floor + std::log(force_all_log_arg))
+                    || (ctx->params->ab_force_all_at_min_depth
+                        && ctx->params->ab_enable
+                        && depth >= ctx->params->ab_min_depth));
+
+            const auto [child_alpha, child_beta] = child_window();
 
             bool any_fork   = false;
             for (uint16_t i = 0; i < num_moves; ++i) {
                 Plan& p = plans[i];
+
+                // Phase gate. In kPhaseAll this is always true, so the
+                // loop below is the original one.
+                if (!eligible(static_cast<int>(i))) continue;
 
                 bool is_pv_force = false;
                 if (p.mode == Mode::Unexpanded) {
@@ -1368,11 +1664,18 @@ inline constexpr auto recursive_search =
                 p.isPV = pv_mode_child;
                 co_await lf::fork[recursive_search](
                     ctx, std::move(child_permit), std::move(cb),
-                    target_depth, rec_depth + 1, pv_mode_child, &p);
+                    target_depth, rec_depth + 1, pv_mode_child,
+                    child_alpha, child_beta, &p);
             }
 
             if (any_fork) {
                 co_await lf::join;
+                // A scout that beat alpha means we are about to abandon
+                // this phase for the fallback, so finishing the loop
+                // would be wasted work.
+                if (phase == kPhaseScout && best_scout_value() > node_alpha) {
+                    break;
+                }
             } else if (iter > 0) {
                 // Nothing past its depth gate this iter — iter 1+ where
                 // every plan that could grow is within break_eps and
@@ -1388,6 +1691,58 @@ inline constexpr auto recursive_search =
         assert(iter < max_iters &&
                "clamp loop hit clamp_max_iters without converging; "
                "falling through to rollup on an unconverged allocation state");
+
+        // ── phase transition ─────────────────────────────────────────
+        // Guard on abort first: an aborted phase leaves plan rows stale,
+        // and a stale row must never be allowed to produce an alpha and
+        // hence a cutoff decision.
+        if (ctx->w->should_abort()) co_return;
+
+        if (phase == kPhaseBest) {
+            // The best child's value is now real (it was searched with
+            // our own window). Raise alpha to it; if that already reaches
+            // beta the node fails high and no sibling can matter.
+            node_alpha = std::max(node_alpha, -plans[ab_best_idx].Q);
+            if (node_alpha >= beta) {
+                ctx->w->ab_cutoff_a.fetch_add(1, std::memory_order_relaxed);
+                ab_suppress_tt = zero_window_in;
+                break;
+            }
+            phase = kPhaseScout;
+            continue;
+        }
+
+        if (phase == kPhaseScout) {
+            const float best_scout = best_scout_value();
+            if (best_scout > node_alpha) {
+                // Move ordering was wrong: a sibling beat the child we
+                // believed was best.
+                if (!zero_window_in && best_scout >= beta) {
+                    // Full-window node, and the sibling cleared beta
+                    // outright — a genuine fail-high, so there is nothing
+                    // left to establish.
+                    ctx->w->ab_cutoff_b.fetch_add(
+                        1, std::memory_order_relaxed);
+                    break;
+                }
+                // Otherwise we owe our caller a real value, which means
+                // discarding the alpha-beta work and running the original
+                // loop from the state we started in.
+                plans = ab_snapshot;
+                ctx->w->ab_fallback.fetch_add(1, std::memory_order_relaxed);
+                phase = kPhaseAll;
+                continue;
+            }
+            // Every scout came back at or below alpha: the best child
+            // stands and the siblings' subtrees were never opened. This
+            // is the saving.
+            ctx->w->ab_early_return.fetch_add(1, std::memory_order_relaxed);
+            ab_suppress_tt = zero_window_in;
+            break;
+        }
+
+        break;  // kPhaseAll: the original loop ran to completion.
+        }  // end phase loop
     }
 
     // ── Rollup: negamax over Expanded plans ─────────────────────────
@@ -1396,6 +1751,14 @@ inline constexpr auto recursive_search =
     // (children store Q in child-STM convention; negation flips to
     // parent POV.) Unexpanded children that never cleared the gate
     // are dropped entirely.
+    //
+    // `ab_suppress_tt` withholds only the TT write, never the `*out`
+    // write: a scout's rolled-up value is a bound, so publishing it as an
+    // exact TT value would leak it into unrelated paths that transpose
+    // here, but our caller dispatched the scout and interprets the bound
+    // correctly. `*out->depth` still carries the target depth so the
+    // caller's `alloc > p.depth` fork gate closes and its clamp loop can
+    // converge.
     float best = -std::numeric_limits<float>::infinity();
     int  best_idx = -1;
     bool any_expanded = false;
@@ -1443,10 +1806,14 @@ inline constexpr auto recursive_search =
             // doesn't ratchet TT depth below the NN's
             // confidence-derived floor.
             const float d_write = std::max(depth, depth_floor);
-            v2::SearchArena::store_qd_force(entry, Q_new, d_write);
+            if (!ab_suppress_tt) {
+                v2::SearchArena::store_qd_force(entry, Q_new, d_write);
+            }
             if (out) { out->Q = Q_new; out->depth = d_write; }
         } else {
-            v2::SearchArena::update_qd(entry, Q_new, depth);
+            if (!ab_suppress_tt) {
+                v2::SearchArena::update_qd(entry, Q_new, depth);
+            }
             // Hand the rolled-up (Q, depth) back to the parent's plan
             // row. If update_qd above lost the CAS to a peer with a
             // deeper entry, the parent still gets our local rollup —
@@ -1481,7 +1848,8 @@ inline constexpr auto root_search =
     lfsync::Permit p = co_await ctx->sem->acquire();
     co_await lf::call[recursive_search](
         ctx, std::move(p), std::move(board), depth,
-        /*rec_depth=*/0u, /*pv_mode=*/true, /*out=*/nullptr);
+        /*rec_depth=*/0u, /*pv_mode=*/true,
+        /*alpha=*/-1.0f, /*beta=*/1.0f, /*out=*/nullptr);
     co_await lf::join;
 };
 
@@ -1931,6 +2299,47 @@ public:
     }
 
     /**
+     * Alpha-beta overlay tallies for the most recent (or in-flight)
+     * search, summed across workers. Reset at the start of every
+     * `search()`. See `WorkerSearch`'s `ab_*` members for the meaning of
+     * each field; `attempts` is the denominator for the rest.
+     *
+     * `attempts == 0` with `ab_enable` true means no node ever reached
+     * `ab_min_depth` — the threshold is too high for the budget searched.
+     * A large `skip_unexpanded` share means the "all children Expanded"
+     * precondition is rejecting nodes, which `ab_force_all_at_min_depth`
+     * exists to fix.
+     */
+    struct AbStats {
+        uint64_t attempts        = 0;
+        uint64_t skip_unexpanded = 0;
+        uint64_t cutoff_a        = 0;
+        uint64_t cutoff_b        = 0;
+        uint64_t early_return    = 0;
+        uint64_t fallback        = 0;
+        // Max over workers, not a sum. Compare against
+        // detail::kRecursiveDepthLimit: sitting at the limit means the
+        // descent is being stopped by the recursion cap rather than by
+        // depth exhaustion, and each of those frames is a nested machine
+        // frame on the worker's stack.
+        uint32_t max_rec_depth   = 0;
+    };
+    [[nodiscard]] AbStats ab_stats() const noexcept {
+        AbStats s;
+        for (const auto& w : workers_) {
+            s.attempts        += w->ab_attempts.load(std::memory_order_relaxed);
+            s.skip_unexpanded += w->ab_skip_unexpanded.load(std::memory_order_relaxed);
+            s.cutoff_a        += w->ab_cutoff_a.load(std::memory_order_relaxed);
+            s.cutoff_b        += w->ab_cutoff_b.load(std::memory_order_relaxed);
+            s.early_return    += w->ab_early_return.load(std::memory_order_relaxed);
+            s.fallback        += w->ab_fallback.load(std::memory_order_relaxed);
+            s.max_rec_depth    = std::max(
+                s.max_rec_depth, w->max_rec_depth.load(std::memory_order_relaxed));
+        }
+        return s;
+    }
+
+    /**
      * Best root move, chosen as the root child with the highest PUCT
      * allocation `N_i` rather than the highest `-Q`. We rebuild the descent's
      * Pass-1 `Plan` rows for the root's direct children, run the same Halley
@@ -2063,9 +2472,12 @@ public:
         }
 
         // Run the same dual solve the descent uses, at the root's TT depth.
+        // `phi_cross_depth` must come from the same params as `c_puct` or
+        // this reproduces a different allocation than the search's.
         detail::compute_log_allocations(plans.data(),
                                         static_cast<int>(plans.size()),
-                                        root_d, last_params_.c_puct);
+                                        root_d, last_params_.c_puct,
+                                        last_params_.phi_cross_depth);
 
         // ── Argmax over Expanded rows by alloc (tiebreak: P, then depth) ──
         int  best_i     = -1;
@@ -2419,6 +2831,13 @@ private:
             w.stop.store(false, std::memory_order_relaxed);
             w.evals.store(0, std::memory_order_relaxed);
             w.tt_claims.store(0, std::memory_order_relaxed);
+            w.ab_attempts.store(0, std::memory_order_relaxed);
+            w.ab_skip_unexpanded.store(0, std::memory_order_relaxed);
+            w.ab_cutoff_a.store(0, std::memory_order_relaxed);
+            w.ab_cutoff_b.store(0, std::memory_order_relaxed);
+            w.ab_early_return.store(0, std::memory_order_relaxed);
+            w.ab_fallback.store(0, std::memory_order_relaxed);
+            w.max_rec_depth.store(0, std::memory_order_relaxed);
             const float start = cfg.start_depth
                               + (static_cast<float>(i) / static_cast<float>(num_workers_))
                                 * cfg.delta_depth;

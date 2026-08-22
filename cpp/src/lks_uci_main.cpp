@@ -41,6 +41,26 @@
  *   LKS_MAX_DEPTH           (default 32; log-scale ID ceiling on every
  *                            `go` → LksSearchConfig::max_depth)
  *
+ *   Alpha-beta overlay and exploration law (see SearchParams). Both are
+ *   separately switchable so their effects can be measured independently;
+ *   LKS_AB_ENABLE=0 reproduces the pre-alpha-beta descent and
+ *   LKS_PHI_CROSS_DEPTH=10 the pre-existing exploration law:
+ *   LKS_AB_ENABLE           (default 1; run the alpha-beta phases)
+ *   LKS_AB_MIN_DEPTH        (default 5.9915 = log 400; min node depth at
+ *                            which the phases run at all)
+ *   LKS_AB_EPS              (default 1e-5; null-window half-width, in Q
+ *                            units — Q is continuous so there is no
+ *                            "alpha + 1")
+ *   LKS_AB_FORCE_ALL        (default 1; force-expand every child once a
+ *                            node reaches LKS_AB_MIN_DEPTH, so the
+ *                            "all children Expanded" precondition of the
+ *                            phases becomes self-fulfilling)
+ *   LKS_PHI_CROSS_DEPTH     (default 5.9915 = log 400; crossover of the
+ *                            φ(N) exploration law, N^0.72 below and N^1
+ *                            above. Lowering it widens allocations well
+ *                            above the N=400 anchor and wants LKS_C_PUCT
+ *                            retuned down)
+ *
  *   Game-clock time management (see LksSearchConfig::TimeControl). All
  *   piped into cfg.time on every `go`; `go wtime/btime[/winc/binc]`
  *   derive a soft/hard budget from the side-to-move's clock, while
@@ -197,7 +217,8 @@ public:
                  float wl_temp_white,
                  float wl_temp_black,
                  float max_depth,
-                 catgpt::lks::TimeControl time_tunables)
+                 catgpt::lks::TimeControl time_tunables,
+                 catgpt::lks::detail::SearchParams params_proto)
         : search_(std::move(engine_path), lifetime_max_evals,
                   workers_per_gpu, coros_per_worker, max_batch_size,
                   std::move(syzygy_path))
@@ -208,6 +229,7 @@ public:
         , wl_temp_black_(wl_temp_black)
         , max_depth_(max_depth)
         , time_tunables_(time_tunables)
+        , params_proto_(params_proto)
     {}
 
     void run() {
@@ -456,6 +478,9 @@ private:
         cfg.max_evals = 1'000'000'000ULL;
         cfg.delta_depth = delta_depth_;
         cfg.max_depth = max_depth_;
+        // Start from the resolved prototype (alpha-beta + φ knobs), then
+        // apply the individually-plumbed tunables on top.
+        cfg.params = params_proto_;
         cfg.params.c_puct = c_puct_;
         cfg.params.clamp_step = clamp_step_;
         cfg.params.wl_temp_white = wl_temp_white_;
@@ -561,6 +586,9 @@ private:
     float wl_temp_black_;
     float max_depth_;
     catgpt::lks::TimeControl time_tunables_;
+    // Descent tunables that have no dedicated member above (alpha-beta
+    // overlay + φ crossover). Copied into cfg.params on every `go`.
+    catgpt::lks::detail::SearchParams params_proto_;
     std::string prev_fen_;
     std::vector<std::string> prev_moves_;
 
@@ -592,7 +620,8 @@ private:
 // `go` loop). Mirrors the synchronous search pattern in lks_search_main.cpp.
 static int run_bench(const fs::path& engine_path, const std::string& fen,
                      uint64_t nodes, int workers, int coros, int max_batch,
-                     fs::path syzygy) {
+                     fs::path syzygy,
+                     catgpt::lks::detail::SearchParams params) {
     if (!fs::exists(engine_path)) {
         std::println(stderr, "Error: TensorRT engine file not found: {}",
                      engine_path.string());
@@ -606,9 +635,12 @@ static int run_bench(const fs::path& engine_path, const std::string& fen,
 
         catgpt::lks::LksSearchConfig cfg;
         cfg.max_evals = nodes;
+        cfg.params = params;
         cfg.on_uci_line = [](std::string_view) {};  // suppress info lines
 
         std::println(stderr, "Engine loaded; running bench ({} eval budget)", nodes);
+        const uint64_t pre_gpu_evals   = search.lifetime_gpu_evals();
+        const uint64_t pre_gpu_batches = search.lifetime_gpu_batches();
         const auto t0 = std::chrono::steady_clock::now();
         search.search(std::move(cfg));
         while (search.is_searching()) {
@@ -619,15 +651,38 @@ static int run_bench(const fs::path& engine_path, const std::string& fen,
 
         const uint64_t evals = search.total_evals();
         const chess::Move best = search.bestmove();
+        // Realized GPU batch occupancy. The descent's fan-out shape is what
+        // fills batches, so avg_batch is the metric that moves when the
+        // dispatch order changes (e.g. a serialized eldest brother).
+        const uint64_t gpu_evals   = search.lifetime_gpu_evals() - pre_gpu_evals;
+        const uint64_t gpu_batches = search.lifetime_gpu_batches() - pre_gpu_batches;
         std::println("==========================");
         std::println("Bench position : {}", fen);
         std::println("Nodes searched : {}", evals);
         std::println("Time (ms)      : {}", ms);
         std::println("Nodes/second   : {}",
                      ms > 0 ? evals * 1000ULL / static_cast<uint64_t>(ms) : 0);
+        std::println("GPU batches    : {}", gpu_batches);
+        std::println("Avg batch size : {:.2f}",
+                     gpu_batches > 0 ? static_cast<double>(gpu_evals)
+                                     / static_cast<double>(gpu_batches)
+                                     : 0.0);
         std::println("Best move      : {}",
                      best != chess::Move::NO_MOVE
                          ? chess::uci::moveToUci(best) : std::string{"0000"});
+        // Alpha-beta overlay outcome. `attempts` counts nodes that reached
+        // ab_min_depth; the four exits below sum to the admitted subset,
+        // and `skip_unexp` is the share rejected by the all-Expanded
+        // precondition.
+        const auto ab = search.ab_stats();
+        std::println("AB attempts    : {}", ab.attempts);
+        std::println("AB skip_unexp  : {}", ab.skip_unexpanded);
+        std::println("AB cutoff_A    : {}", ab.cutoff_a);
+        std::println("AB cutoff_B    : {}", ab.cutoff_b);
+        std::println("AB early_ret   : {}", ab.early_return);
+        std::println("AB fallback    : {}", ab.fallback);
+        std::println("Max rec depth  : {} (limit {})", ab.max_rec_depth,
+                     catgpt::lks::detail::kRecursiveDepthLimit);
         std::println("==========================");
         return 0;
     } catch (const std::exception& e) {
@@ -665,6 +720,11 @@ static void print_usage(const char* prog) {
         "  --wl-temp-white F            [LKS_WL_TEMP_WHITE=0.5]\n"
         "  --wl-temp-black F            [LKS_WL_TEMP_BLACK=0.5]\n"
         "  --max-depth F                [LKS_MAX_DEPTH=32]\n"
+        "  --ab-enable 0|1              alpha-beta overlay  [LKS_AB_ENABLE=1]\n"
+        "  --ab-min-depth F             min node depth for alpha-beta  [LKS_AB_MIN_DEPTH=5.9915]\n"
+        "  --ab-eps F                   null-window half-width  [LKS_AB_EPS=1e-5]\n"
+        "  --ab-force-all 0|1           force-expand all children at ab-min-depth  [LKS_AB_FORCE_ALL=1]\n"
+        "  --phi-cross-depth F          exploration-law crossover  [LKS_PHI_CROSS_DEPTH=5.9915]\n"
         "  --time-reserve-ms N          [LKS_TIME_RESERVE_MS]\n"
         "  --time-soft-pct F            [LKS_TIME_SOFT_PCT]\n"
         "  --time-hard-pct F            [LKS_TIME_HARD_PCT]\n"
@@ -752,6 +812,28 @@ int main(int argc, char* argv[]) {
                  catgpt::version::VERSION_STRING,
                  catgpt::version::GIT_BRANCH);
 
+    // Alpha-beta overlay + φ crossover. Defaults live on SearchParams; these
+    // only override them. `--ab-enable 0` reproduces the pre-alpha-beta
+    // descent and `--phi-cross-depth 10` the pre-existing exploration law,
+    // so the two changes can be A/B-tested independently of each other.
+    // Resolved before the `bench` intercept so a bench run can exercise
+    // them too.
+    catgpt::lks::detail::SearchParams params_proto;
+    params_proto.ab_enable =
+        cli_int("--ab-enable", "LKS_AB_ENABLE",
+                params_proto.ab_enable ? 1 : 0) != 0;
+    params_proto.ab_min_depth =
+        cli_float("--ab-min-depth", "LKS_AB_MIN_DEPTH", params_proto.ab_min_depth);
+    params_proto.ab_eps =
+        cli_float("--ab-eps", "LKS_AB_EPS", params_proto.ab_eps);
+    params_proto.phi_cross_depth =
+        cli_float("--phi-cross-depth", "LKS_PHI_CROSS_DEPTH",
+                  params_proto.phi_cross_depth);
+    params_proto.ab_force_all_at_min_depth =
+        cli_int("--ab-force-all", "LKS_AB_FORCE_ALL",
+                params_proto.ab_force_all_at_min_depth ? 1 : 0) != 0;
+    params_proto.c_puct = cli_float("--c-puct", "LKS_C_PUCT", params_proto.c_puct);
+
     // `bench` subcommand: arrives as the positional, so intercept it before
     // it would otherwise be treated as a network path. Network resolves from
     // --network / $CATGPT_TRT_ENGINE / default; FEN and node budget have
@@ -774,7 +856,7 @@ int main(int argc, char* argv[]) {
                          cli_int("--workers-per-gpu", "LKS_WORKERS_PER_GPU", 2),
                          cli_int("--coros-per-worker", "LKS_COROS_PER_WORKER", 112),
                          cli_int("--max-batch", "LKS_MAX_BATCH_SIZE", 56),
-                         std::move(syz));
+                         std::move(syz), params_proto);
     }
 
     // Engine path: positional > --network > $CATGPT_TRT_ENGINE > default.
@@ -860,13 +942,19 @@ int main(int argc, char* argv[]) {
             time_tunables.first_move_pct, time_tunables.surprise_pct,
             time_tunables.change_bonus_pct, time_tunables.worsen_bonus_pct,
             time_tunables.worsen_threshold_cp, time_tunables.early_return_margin);
+        std::println(
+            stderr,
+            "AlphaBeta: enable={} min_depth={} eps={} force_all_at_min_depth={} | phi_cross_depth={}",
+            params_proto.ab_enable, params_proto.ab_min_depth,
+            params_proto.ab_eps, params_proto.ab_force_all_at_min_depth,
+            params_proto.phi_cross_depth);
 
         catgpt::LksUciDriver driver(engine_path, lifetime_max_evals,
                                     workers_per_gpu, coros_per_worker,
                                     max_batch_size, std::move(syzygy_path),
                                     delta_depth, c_puct, clamp_step,
                                     wl_temp_white, wl_temp_black, max_depth,
-                                    time_tunables);
+                                    time_tunables, params_proto);
         std::println(stderr, "Engine loaded; entering UCI loop");
         driver.run();
     } catch (const std::exception& e) {
